@@ -57,7 +57,10 @@ class ReleasePreflightTest(unittest.TestCase):
         self.commit()  # The working branch and candidate commit now differ.
         env = dict(os.environ, COMPOSER_AUTH="invalid JSON that must be ignored")
         plan = self.successful_plan(self.run_plan(commit, env=env))
+        self.assertEqual(plan["package"], self.manifest["name"])
         self.assertEqual(plan["commit"], commit)
+        self.assertEqual(plan["destination"], str(self.remote))
+        self.assertEqual(plan["version"], "1.2.3")
         self.assertEqual(plan["tag"], "v1.2.3")
         self.assertEqual(plan["channel"], "packagist")
         self.assertEqual(plan["tag_status"], "missing")
@@ -86,6 +89,9 @@ class ReleasePreflightTest(unittest.TestCase):
             with self.subTest(version=version):
                 self.assertIn("Use SemVer", self.run_plan(commit, version=version).stderr)
         self.assertIn("full 40-character", self.run_plan("HEAD").stderr)
+        self.assertIn("Verify candidate commit", self.run_plan(self.git("rev-parse", "HEAD^{tree}")).stderr)
+        self.manifest["name"] = "example/wrong-package"
+        self.assertIn("Composer name must match", self.run_plan(commit).stderr)
         self.assertEqual(self.git("ls-remote", "--tags", "origin"), "")
 
     def test_staging_uses_native_constraints_and_cannot_clear_public_release(self):
@@ -115,6 +121,27 @@ class ReleasePreflightTest(unittest.TestCase):
             {"package": dependency, "version": "1.4.0"},
         ])
         self.assertEqual(plan["development_versions"], {development: "1.2.0"})
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("rev-parse", "HEAD"), commit)
+        self.assertFalse((self.repository / "composer.lock").exists())
+
+        # Resolve the same constraints independently and compare the reported versions to its lock.
+        native = self.root / "native"
+        native.mkdir()
+        (native / "composer.json").write_text(json.dumps(self.manifest))
+        native_home = native / "composer-home"
+        native_env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
+        subprocess.run(
+            ["composer", "update", "--no-install", "--no-audit", "--no-interaction",
+             "--no-plugins", "--no-scripts"],
+            cwd=native, env=dict(native_env, COMPOSER_HOME=str(native_home)), check=True,
+            capture_output=True, text=True,
+        )
+        lock = json.loads((native / "composer.lock").read_text())
+        self.assertEqual({row["package"]: row["version"] for row in plan["runtime_dependency_order"]},
+                         {row["name"]: row["version"] for row in lock["packages"]})
+        self.assertEqual(plan["development_versions"],
+                         {row["name"]: row["version"] for row in lock["packages-dev"]})
         self.manifest["require"][dependency] = "^3"
         incompatible = self.run_plan(self.commit(), *options)
         self.assertNotEqual(incompatible.returncode, 0)
@@ -131,6 +158,8 @@ class ReleasePreflightTest(unittest.TestCase):
         cycle = self.run_plan(commit, *options)
         self.assertNotEqual(cycle.returncode, 0)
         self.assertIn("dependency cycle", cycle.stderr)
+        self.assertIn(dependency, cycle.stderr)
+        self.assertIn(leaf, cycle.stderr)
 
 
 if __name__ == "__main__":
