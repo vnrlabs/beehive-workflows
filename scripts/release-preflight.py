@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Plan one immutable package release using Git and Composer."""
+import argparse
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+from urllib.parse import urlsplit
+
+
+SEMVER = re.compile(
+    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
+
+
+class PreflightError(Exception):
+    pass
+
+
+def command(args, directory, step, env=None):
+    result = subprocess.run(args, cwd=directory, env=env, capture_output=True)
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip()
+        raise PreflightError(f"{step} failed:\n{detail}")
+    return result.stdout
+
+
+def release_tag(version):
+    match = SEMVER.fullmatch(version)
+    if not match or (match[1] and any(
+        part.isdigit() and len(part) > 1 and part.startswith("0")
+        for part in match[1].split(".")
+    )):
+        raise PreflightError("Use SemVer without the v prefix, for example 1.2.3 or 1.2.3-rc.1.")
+    return f"v{version}"
+
+
+def inspect_tags(repository, remote, tag, commit):
+    destinations = command(
+        ["git", "remote", "get-url", "--push", "--all", remote],
+        repository, "Read the release destination",
+    ).decode().splitlines()
+    if len(destinations) != 1:
+        raise PreflightError("The release remote must have exactly one push destination.")
+    destination = destinations[0]
+    parsed = urlsplit(destination) if "://" in destination else None
+    if parsed and (parsed.password is not None or parsed.query or parsed.fragment
+                   or (parsed.scheme in ("http", "https") and parsed.username is not None)):
+        raise PreflightError("Use a Git credential helper or SSH instead of credentials in the remote URL.")
+    ref = f"refs/tags/{tag}"
+    local = command(
+        ["git", "for-each-ref", "--format=%(refname)", ref], repository, "Inspect local tags",
+    ).decode().splitlines()
+    if ref in local:
+        target = command(["git", "rev-parse", f"{ref}^{{commit}}"], repository, "Peel the local tag")
+        if target.decode().strip() != commit:
+            raise PreflightError(f"Local tag {tag} points to a different commit.")
+    remote_refs = dict(
+        (name, target)
+        for target, name in (
+            row.split() for row in command(
+                ["git", "ls-remote", "--tags", "--", destination, ref, f"{ref}^{{}}"],
+                repository, "Inspect destination tags",
+            ).decode().splitlines()
+        )
+    )
+    target = remote_refs.get(f"{ref}^{{}}", remote_refs.get(ref))
+    if target and target != commit:
+        raise PreflightError(f"Destination tag {tag} points to {target}, expected {commit}.")
+    return destination, "matching" if target else "missing"
+
+
+def resolve(directory, composer_home, auth, step, root_version=None):
+    composer_home.mkdir()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
+    env["COMPOSER_HOME"] = str(composer_home)
+    if root_version:
+        env["COMPOSER_ROOT_VERSION"] = root_version
+    if auth:
+        env["COMPOSER_AUTH"] = auth
+    command(
+        ["composer", "update", "--no-install", "--no-audit", "--no-interaction", "--no-progress",
+         "--no-plugins", "--no-scripts"],
+        directory, step, env,
+    )
+    return json.loads((directory / "composer.lock").read_text())
+
+
+def dependency_order(packages):
+    by_name = {package["name"]: package for package in packages}
+    visiting, ordered = set(), {}
+
+    def visit(name):
+        if name in visiting:
+            raise PreflightError(f"Composer resolved a dependency cycle involving {name}.")
+        if name in ordered:
+            return
+        visiting.add(name)
+        for dependency in sorted(by_name[name].get("require", {})):
+            if dependency in by_name:
+                visit(dependency)
+        visiting.remove(name)
+        ordered[name] = by_name[name]["version"]
+
+    for name in sorted(by_name):
+        visit(name)
+    return [{"package": name, "version": version} for name, version in ordered.items()]
+
+
+def plan(args):
+    repository = args.repository.resolve()
+    tag = release_tag(args.version)
+    if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
+        raise PreflightError("Provide the full 40-character lowercase Git commit SHA.")
+    commit = command(
+        ["git", "rev-parse", "--verify", f"{args.commit}^{{commit}}"], repository, "Verify candidate commit",
+    ).decode().strip()
+    if commit != args.commit:
+        raise PreflightError("The selected object must be the release commit itself.")
+    destination, tag_status = inspect_tags(repository, args.remote, tag, commit)
+
+    isolated_public = args.channel == "packagist" and not args.staging
+    if isolated_public and args.repositories:
+        raise PreflightError("Public preflight uses Packagist only. Use --staging for custom repositories.")
+    repositories = json.loads(args.repositories.read_text()) if args.repositories else []
+    if not isinstance(repositories, list) or not all(isinstance(repo, dict) for repo in repositories):
+        raise PreflightError("Provide custom repositories as a JSON array of Composer repository objects.")
+    auth = None if isolated_public else os.environ.get("COMPOSER_AUTH")
+
+    with tempfile.TemporaryDirectory(prefix="beehive-release-") as temp:
+        scratch = Path(temp)
+        source = scratch / "candidate"
+        source.mkdir()
+        archive = command(["git", "archive", commit], repository, "Read immutable package source")
+        with tarfile.open(fileobj=io.BytesIO(archive)) as package_archive:
+            package_archive.extractall(source, filter="data")
+        manifest_path = source / "composer.json"
+        if not manifest_path.is_file():
+            raise PreflightError("The selected standalone commit must have composer.json at its root.")
+        manifest = json.loads(manifest_path.read_text())
+        if not isinstance(manifest, dict) or manifest.get("name") != args.package or "version" in manifest:
+            raise PreflightError("Composer name must match --package, and the manifest must omit version.")
+        requirements = manifest.get("require", {})
+        dev_requirements = manifest.get("require-dev", {})
+
+        consumer = scratch / "consumer"
+        consumer.mkdir()
+        candidate = {
+            "type": "path", "url": str(source),
+            "options": {"symlink": False, "versions": {args.package: args.version}},
+        }
+        (consumer / "composer.json").write_text(json.dumps({
+            "name": "beehive/release-preflight",
+            "require": {args.package: args.version},
+            "repositories": [candidate, *repositories],
+        }))
+        runtime = resolve(consumer, scratch / "runtime-home", auth, "Resolve runtime dependencies")
+        ordered = dependency_order(runtime["packages"])
+
+        # Resolve the development root independently with its declared constraints.
+        dev = {key: value for key, value in manifest.items() if key != "repositories"}
+        dev["repositories"] = repositories
+        manifest_path.write_text(json.dumps(dev))
+        development = resolve(
+            source, scratch / "dev-home", auth, "Resolve development dependencies", args.version,
+        )
+        dependency_order(development["packages"] + development["packages-dev"])
+
+    return {
+        "package": args.package, "commit": commit, "version": args.version, "tag": tag,
+        "destination": destination, "channel": args.channel, "tag_status": tag_status,
+        "planned_tag_action": "reuse existing tag" if tag_status == "matching" else "create tag after approval",
+        "validation": "staging-only" if args.staging else "intended-channel",
+        "required_evidence": ["shared CI and integrity checks", "release approval", "post-tag channel verification"],
+        "runtime_constraints": requirements, "development_constraints": dev_requirements,
+        "runtime_dependency_order": [entry for entry in ordered if entry["package"] != args.package],
+        "development_versions": {
+            package["name"]: package["version"] for package in development["packages-dev"]
+        },
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repository", type=Path, default=Path.cwd())
+    parser.add_argument("--remote", default="origin")
+    parser.add_argument("--package", required=True)
+    parser.add_argument("--commit", required=True)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--channel", required=True, choices=("packagist", "private-git"))
+    parser.add_argument("--staging", action="store_true")
+    parser.add_argument("--repositories", type=Path, help="JSON array of trusted Composer repository objects")
+    args = parser.parse_args()
+    try:
+        print(json.dumps(plan(args), indent=2))
+    except (PreflightError, OSError, ValueError, tarfile.TarError) as error:
+        parser.exit(1, f"Release preflight: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
