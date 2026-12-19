@@ -134,14 +134,17 @@ jobs:
       - name: Audit resolved runtime dependencies
         run: |
           cd "$RELEASE_DIR/consumer"
-          composer audit --locked --no-dev --no-interaction
+          export COMPOSER_HOME="$RELEASE_DIR/composer-home"
+          unset COMPOSER_AUTH
+          composer audit --locked --no-dev --no-interaction --no-plugins --no-scripts
 
       - name: Check reviewed runtime licenses
         env:
           APPROVED_LICENSES: ${{ inputs.approved-licenses }}
         run: |
           cd "$RELEASE_DIR/consumer"
-          composer licenses --no-dev --format=json --no-interaction > "$RELEASE_DIR/licenses.json"
+          export COMPOSER_HOME="$RELEASE_DIR/composer-home"
+          composer licenses --no-dev --format=json --no-interaction --no-plugins --no-scripts > "$RELEASE_DIR/licenses.json"
           unapproved=$(jq -r --argjson approved "$APPROVED_LICENSES" '
             if ($approved | type != "array" or length == 0 or any(.[]; type != "string" or length == 0))
             then error("approved-licenses must be a nonempty JSON array of reviewed license identifiers")
