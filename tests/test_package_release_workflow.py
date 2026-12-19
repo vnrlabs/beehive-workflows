@@ -114,10 +114,21 @@ class PackageReleaseWorkflowTest(unittest.TestCase):
             {"RELEASE_REPOSITORIES": '[{"type":"path","url":"/tmp/example"}]'},
         ):
             self.assertNotEqual(self.step("preflight", entry, **invalid).returncode, 0)
-        reviewer = {"type": "required_reviewers", "prevent_self_review": True, "reviewers": [{"type": "User"}]}
-        for rules, accepted in (([reviewer], True), ([], False), ([reviewer | {"prevent_self_review": False}], False)):
+        user = {"type": "User", "reviewer": {"login": "fixture-maintainer"}}
+        reviewer = {"type": "required_reviewers", "prevent_self_review": True, "reviewers": [user]}
+        solo = reviewer | {"prevent_self_review": False}
+        for mode, rules, actor, accepted in (
+            ("false", [reviewer], "fixture-maintainer", True),
+            ("false", [solo], "fixture-maintainer", False),
+            ("true", [solo], "fixture-maintainer", True),
+            ("true", [solo], "another-user", False),
+            ("true", [reviewer], "fixture-maintainer", False),
+            ("true", [solo | {"reviewers": [user, user]}], "fixture-maintainer", False),
+            ("true", [], "fixture-maintainer", False),
+        ):
             response = json.dumps({"protection_rules": rules})
-            result = self.step("publish", "Require configured independent release review", API_RESPONSE=response)
+            result = self.step("publish", "Verify configured release review",
+                               API_RESPONSE=response, SOLO_MAINTAINER=mode, GITHUB_ACTOR=actor)
             self.assertEqual(result.returncode == 0, accepted)
 
     def test_tag_writes_require_all_successful_read_only_jobs_and_approval(self):

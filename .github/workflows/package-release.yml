@@ -26,6 +26,10 @@ on:
       publish:
         type: boolean
         default: false
+      solo-maintainer:
+        description: Allow a sole required reviewer to approve their own manual dispatch.
+        type: boolean
+        default: false
       runtime-matrix:
         type: string
         required: true
@@ -210,13 +214,25 @@ jobs:
     outputs:
       tag-status: ${{ steps.tag.outputs.status }}
     steps:
-      - name: Require configured independent release review
+      - name: Verify configured release review
         env:
           GH_TOKEN: ${{ github.token }}
+          SOLO_MAINTAINER: ${{ inputs.solo-maintainer }}
         run: |
           gh api "repos/$GITHUB_REPOSITORY/environments/package-release" |
-            jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length > 0))' >/dev/null ||
-            { echo "Configure required reviewers and prevent self-review in package-release."; exit 1; }
+            jq -e --arg solo "$SOLO_MAINTAINER" --arg actor "$GITHUB_ACTOR" '
+              any(.protection_rules[]?;
+                .type == "required_reviewers" and
+                (if $solo == "true" then
+                   .prevent_self_review == false and
+                   (.reviewers | length == 1) and
+                   .reviewers[0].type == "User" and
+                   .reviewers[0].reviewer.login == $actor
+                 else
+                   .prevent_self_review == true and (.reviewers | length > 0)
+                 end))
+            ' >/dev/null ||
+            { echo "The package-release reviewer settings do not match the selected approval mode."; exit 1; }
 
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
