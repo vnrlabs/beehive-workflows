@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Plan one immutable package release using Git and Composer."""
 import argparse
+from graphlib import CycleError, TopologicalSorter
 import io
 import json
 import os
@@ -78,7 +79,7 @@ def inspect_tags(repository, remote, tag, commit):
 
 
 def resolve(directory, composer_home, auth, step, root_version=None):
-    composer_home.mkdir()
+    composer_home.mkdir(exist_ok=True)
     env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
     env["COMPOSER_HOME"] = str(composer_home)
     if root_version:
@@ -94,24 +95,21 @@ def resolve(directory, composer_home, auth, step, root_version=None):
 
 
 def dependency_order(packages):
-    by_name = {package["name"]: package for package in packages}
-    visiting, ordered = set(), {}
-
-    def visit(name):
-        if name in visiting:
-            raise PreflightError(f"Composer resolved a dependency cycle involving {name}.")
-        if name in ordered:
-            return
-        visiting.add(name)
-        for dependency in sorted(by_name[name].get("require", {})):
-            if dependency in by_name:
-                visit(dependency)
-        visiting.remove(name)
-        ordered[name] = by_name[name]["version"]
-
-    for name in sorted(by_name):
-        visit(name)
-    return [{"package": name, "version": version} for name, version in ordered.items()]
+    # Composer selects the versions. Its lock lists packages alphabetically, and
+    # Composer can lock cycles, so sort only the edges between locked packages.
+    versions = {package["name"]: package["version"] for package in packages}
+    graph = {
+        package["name"]: sorted(versions.keys() & package.get("require", {}).keys())
+        for package in sorted(packages, key=lambda package: package["name"])
+    }
+    try:
+        return [
+            {"package": name, "version": versions[name]}
+            for name in TopologicalSorter(graph).static_order()
+        ]
+    except CycleError as error:
+        cycle = " -> ".join(error.args[1])
+        raise PreflightError(f"Composer resolved a dependency cycle: {cycle}.") from error
 
 
 def plan(args):
@@ -136,6 +134,7 @@ def plan(args):
 
     with tempfile.TemporaryDirectory(prefix="beehive-release-") as temp:
         scratch = Path(temp)
+        composer_home = scratch / "composer-home"
         source = scratch / "candidate"
         source.mkdir()
         archive = command(["git", "archive", commit], repository, "Read immutable package source")
@@ -161,15 +160,14 @@ def plan(args):
             "require": {args.package: args.version},
             "repositories": [candidate, *repositories],
         }))
-        runtime = resolve(consumer, scratch / "runtime-home", auth, "Resolve runtime dependencies")
+        runtime = resolve(consumer, composer_home, auth, "Resolve runtime dependencies")
         ordered = dependency_order(runtime["packages"])
 
         # Resolve the development root independently with its declared constraints.
-        dev = {key: value for key, value in manifest.items() if key != "repositories"}
-        dev["repositories"] = repositories
-        manifest_path.write_text(json.dumps(dev))
+        manifest["repositories"] = repositories
+        manifest_path.write_text(json.dumps(manifest))
         development = resolve(
-            source, scratch / "dev-home", auth, "Resolve development dependencies", args.version,
+            source, composer_home, auth, "Resolve development dependencies", args.version,
         )
         dependency_order(development["packages"] + development["packages-dev"])
 
