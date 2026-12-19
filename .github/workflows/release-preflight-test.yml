@@ -6,6 +6,9 @@ on:
       - '.github/workflows/release-preflight-test.yml'
       - 'scripts/release-preflight.py'
       - 'tests/test_release_preflight.py'
+      - 'tests/test_release_operations.py'
+      - 'scripts/release-operations.py'
+      - '.github/workflows/package-release.yml'
 
 permissions:
   contents: read

@@ -1,0 +1,285 @@
+name: Manual package release
+
+on:
+  workflow_call:
+    secrets:
+      composer-auth:
+        description: Read-only Composer credentials for private Git.
+        required: false
+    inputs:
+      package:
+        type: string
+        required: true
+      commit:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      channel:
+        type: string
+        required: true
+      destination:
+        description: Approved GitHub repository in owner/name form.
+        type: string
+        required: true
+      publish:
+        type: boolean
+        default: false
+      runtime-matrix:
+        type: string
+        required: true
+      php-version:
+        type: string
+        required: true
+      approved-licenses:
+        type: string
+        required: true
+      required-files:
+        type: string
+        default: '[]'
+      repositories:
+        description: JSON array of approved Composer repositories for private Git.
+        type: string
+        default: '[]'
+      extensions:
+        type: string
+        default: ''
+      test-script:
+        type: string
+        default: test
+      quality-script:
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-release-${{ github.repository }}-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TOOLS_REF: f9e946116b414810ce0fd6a27cc667206084728a
+  SOURCE_COMMIT: ${{ inputs.commit }}
+  PACKAGE: ${{ inputs.package }}
+  VERSION: ${{ inputs.version }}
+  CHANNEL: ${{ inputs.channel }}
+  DESTINATION: ${{ inputs.destination }}
+  RELEASE_REPOSITORIES: ${{ inputs.repositories }}
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - name: Require a manual dispatch from the approved destination
+        env:
+          EVENT: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$EVENT" != workflow_dispatch || "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" || "$DESTINATION" != "$GITHUB_REPOSITORY" ]]; then
+            echo "Run the release manually from the approved repository's default branch."
+            exit 1
+          fi
+          if [[ ! "$SOURCE_COMMIT" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "Use an exact full commit SHA."
+            exit 1
+          fi
+          visibility=$(gh api "repos/$GITHUB_REPOSITORY" --jq .visibility)
+          case "$CHANNEL:$visibility" in
+            packagist:public)
+              test "$RELEASE_REPOSITORIES" = '[]' || { echo "Packagist requires standard public sources."; exit 1; }
+              ;;
+            private-git:private|private-git:internal)
+              jq -e 'type == "array" and length > 0' <<< "$RELEASE_REPOSITORIES" >/dev/null
+              ;;
+            *) echo "Repository visibility does not match the requested channel."; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          ref: ${{ inputs.commit }}
+          path: candidate
+          fetch-depth: 0
+          # The preflight only performs Git reads and Composer resolution with scripts disabled.
+          persist-credentials: true
+
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          repository: vnrlabs/beehive-workflows
+          ref: ${{ env.RELEASE_TOOLS_REF }}
+          path: release-tools
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@fcafdd6392932010c2bd5094439b8e33be2a8a09 # 2.37.0
+        with:
+          php-version: ${{ inputs.php-version }}
+          extensions: ${{ inputs.extensions }}
+          tools: composer:v2
+          coverage: none
+
+      - name: Validate the candidate and retain the plan
+        id: plan
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          COMPOSER_AUTH: ${{ inputs.channel == 'private-git' && secrets.composer-auth || '' }}
+        run: |
+          git -C candidate merge-base --is-ancestor "$SOURCE_COMMIT" "refs/remotes/origin/$DEFAULT_BRANCH" ||
+            { echo "The candidate must be reachable from the default branch."; exit 1; }
+          args=()
+          if [[ "$CHANNEL" == private-git ]]; then
+            printf '%s\n' "$RELEASE_REPOSITORIES" > "$RUNNER_TEMP/repositories.json"
+            args+=(--repositories "$RUNNER_TEMP/repositories.json")
+          fi
+          plan="$RUNNER_TEMP/release-plan.json"
+          python3 release-tools/scripts/release-preflight.py --repository candidate \
+            --package "$PACKAGE" --commit "$SOURCE_COMMIT" --version "$VERSION" \
+            --channel "$CHANNEL" "${args[@]}" > "$plan"
+          tag=$(jq -er .tag "$plan")
+          (cd candidate && python3 ../release-tools/scripts/release-operations.py notes \
+            --commit "$SOURCE_COMMIT" --tag "$tag") > "$RUNNER_TEMP/release-notes.md"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          {
+            echo '### Pre-tag release plan'
+            echo '```json'
+            cat "$plan"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Retain release plan and notes
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: package-release-plan
+          path: |
+            ${{ runner.temp }}/release-plan.json
+            ${{ runner.temp }}/release-notes.md
+
+  ci:
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/package-ci.yml
+    with:
+      checkout-ref: ${{ inputs.commit }}
+      runtime-matrix: ${{ inputs.runtime-matrix }}
+      extensions: ${{ inputs.extensions }}
+      test-script: ${{ inputs.test-script }}
+    secrets:
+      composer-auth: ${{ inputs.channel == 'private-git' && secrets.composer-auth || '' }}
+
+  integrity:
+    needs: preflight
+    permissions:
+      contents: read
+    uses: ./.github/workflows/public-package-integrity.yml
+    with:
+      checkout-ref: ${{ inputs.commit }}
+      channel: ${{ inputs.channel }}
+      repositories: ${{ inputs.repositories }}
+      php-version: ${{ inputs.php-version }}
+      approved-licenses: ${{ inputs.approved-licenses }}
+      required-files: ${{ inputs.required-files }}
+      extensions: ${{ inputs.extensions }}
+      quality-script: ${{ inputs.quality-script }}
+    secrets:
+      composer-auth: ${{ inputs.channel == 'private-git' && secrets.composer-auth || '' }}
+
+  publish:
+    if: inputs.publish
+    needs: [preflight, ci, integrity]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: package-release
+    permissions:
+      contents: write
+    outputs:
+      tag-status: ${{ steps.tag.outputs.status }}
+    steps:
+      - name: Require configured independent release review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/environments/package-release" |
+            jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length > 0))' >/dev/null ||
+            { echo "Configure required reviewers and prevent self-review in package-release."; exit 1; }
+
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          ref: ${{ inputs.commit }}
+          path: candidate
+          persist-credentials: true
+
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          repository: vnrlabs/beehive-workflows
+          ref: ${{ env.RELEASE_TOOLS_REF }}
+          path: release-tools
+          persist-credentials: false
+
+      - name: Create or reuse the immutable Git tag
+        id: tag
+        working-directory: candidate
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          status=$(python3 ../release-tools/scripts/release-operations.py tag --commit "$SOURCE_COMMIT" --tag "$TAG")
+          printf 'status=%s\n' "$status" >> "$GITHUB_OUTPUT"
+          printf '### Git tag\n\n%s at %s (%s)\n' "$TAG" "$SOURCE_COMMIT" "$status" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or reuse GitHub release notes
+        working-directory: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft > "$RUNNER_TEMP/existing-release.json"; then
+            notes="$RUNNER_TEMP/release-notes.md"
+            python3 ../release-tools/scripts/release-operations.py notes --commit "$SOURCE_COMMIT" --tag "$TAG" > "$notes"
+            printf '\nSource commit: %s\n' "$SOURCE_COMMIT" >> "$notes"
+            flags=()
+            if [[ "${TAG%%+*}" == *-* ]]; then flags+=(--prerelease); fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file "$notes" "${flags[@]}"
+          else
+            jq -e '.isDraft == false' "$RUNNER_TEMP/existing-release.json" >/dev/null ||
+              { echo "An existing draft needs maintainer review."; exit 1; }
+          fi
+          printf '### GitHub release\n\nRelease notes available for %s.\n' "$TAG" >> "$GITHUB_STEP_SUMMARY"
+
+  verify:
+    needs: [preflight, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          repository: vnrlabs/beehive-workflows
+          ref: ${{ env.RELEASE_TOOLS_REF }}
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@fcafdd6392932010c2bd5094439b8e33be2a8a09 # 2.37.0
+        with:
+          php-version: ${{ inputs.php-version }}
+          extensions: ${{ inputs.extensions }}
+          tools: composer:v2
+          coverage: none
+
+      - name: Verify channel installation of the released version
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          COMPOSER_AUTH: ${{ inputs.channel == 'private-git' && secrets.composer-auth || '' }}
+        run: |
+          if python3 scripts/release-operations.py verify --commit "$SOURCE_COMMIT" \
+            --tag "$TAG" --package "$PACKAGE" --channel "$CHANNEL"; then
+            printf '### Channel verification\n\n%s installed the selected commit for %s.\n' "$CHANNEL" "$TAG" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '### Channel verification\n\nPending for %s. The Git tag is retained. Retry the same commit and version after the channel is ready.\n' "$TAG" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
