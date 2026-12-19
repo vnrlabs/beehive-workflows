@@ -121,6 +121,12 @@ class ReleasePreflightTest(unittest.TestCase):
             {"package": dependency, "version": "1.4.0"},
         ])
         self.assertEqual(plan["development_versions"], {development: "1.2.0"})
+        private_plan = self.successful_plan(
+            self.run_plan(commit, "--channel", "private-git", "--repositories", str(registry_file))
+        )
+        self.assertEqual(private_plan["channel"], "private-git")
+        self.assertEqual(private_plan["validation"], "intended-channel")
+        self.assertEqual(private_plan["runtime_dependency_order"], plan["runtime_dependency_order"])
         self.assertEqual(self.git("status", "--porcelain"), "")
         self.assertEqual(self.git("rev-parse", "HEAD"), commit)
         self.assertFalse((self.repository / "composer.lock").exists())
