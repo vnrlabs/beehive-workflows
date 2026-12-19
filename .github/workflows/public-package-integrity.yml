@@ -54,11 +54,19 @@ jobs:
       - name: Scan package history with redacted findings
         run: |
           package_path=$(realpath --relative-to="$GITHUB_WORKSPACE" "$PWD")
+          log_options=HEAD
+          if [[ "$package_path" != "." ]]; then
+            if [[ ! "$package_path" =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$ || "$package_path" == .. || "$package_path" == ../* ]]; then
+              echo "Use a package directory within the checkout with no spaces or special characters."
+              exit 1
+            fi
+            log_options="HEAD -- $package_path"
+          fi
           docker run --rm --network none -v "$GITHUB_WORKSPACE:/source:ro" \
             -e GITLEAKS_CONFIG_TOML -e GIT_CONFIG_COUNT=1 \
             -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/source \
             "$GITLEAKS_IMAGE" git --redact=100 --ignore-gitleaks-allow \
-            --gitleaks-ignore-path=/dev/null --log-opts="HEAD -- \"$package_path\"" /source
+            --gitleaks-ignore-path=/dev/null --log-opts="$log_options" /source
 
       - name: Set up PHP and Composer
         uses: shivammathur/setup-php@fcafdd6392932010c2bd5094439b8e33be2a8a09 # 2.37.0
