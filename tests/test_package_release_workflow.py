@@ -84,6 +84,14 @@ class PackageReleaseWorkflowTest(unittest.TestCase):
         self.assertFalse((self.root / "outputs").exists())
         self.assertEqual(self.git("ls-remote", "--tags", "origin"), "")
 
+    def test_staging_only_plan_produces_no_usable_tag_output(self):
+        planner = self.root / "release-preflight/scripts/release-preflight.py"
+        planner.write_text(f"print({json.dumps({'validation': 'staging-only', 'tag': 'v1.2.3'})!r})\n")
+        result = self.step("preflight", "Validate the candidate and retain the plan")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / "outputs").exists())
+        self.assertEqual(self.git("ls-remote", "--tags", "origin"), "")
+
     def test_dispatch_and_independent_review_guards(self):
         bin_directory = self.root / "bin"
         bin_directory.mkdir()
