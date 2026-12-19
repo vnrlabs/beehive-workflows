@@ -61,6 +61,7 @@ concurrency:
 
 env:
   RELEASE_TOOLS_REF: f9e946116b414810ce0fd6a27cc667206084728a
+  RELEASE_PREFLIGHT_REF: 304dc1d8e75dcbaa2556c564cd1fedda3028bf0c
   SOURCE_COMMIT: ${{ inputs.commit }}
   PACKAGE: ${{ inputs.package }}
   VERSION: ${{ inputs.version }}
@@ -117,6 +118,14 @@ jobs:
           path: release-tools
           persist-credentials: false
 
+      - name: Check out the reviewed Composer preflight
+        uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          repository: vnrlabs/beehive-workflows
+          ref: ${{ env.RELEASE_PREFLIGHT_REF }}
+          path: release-preflight
+          persist-credentials: false
+
       - uses: shivammathur/setup-php@fcafdd6392932010c2bd5094439b8e33be2a8a09 # 2.37.0
         with:
           php-version: ${{ inputs.php-version }}
@@ -138,10 +147,10 @@ jobs:
             args+=(--repositories "$RUNNER_TEMP/repositories.json")
           fi
           plan="$RUNNER_TEMP/release-plan.json"
-          python3 release-tools/scripts/release-preflight.py --repository candidate \
+          python3 release-preflight/scripts/release-preflight.py --repository candidate \
             --package "$PACKAGE" --commit "$SOURCE_COMMIT" --version "$VERSION" \
             --channel "$CHANNEL" "${args[@]}" > "$plan"
-          tag=$(jq -er .tag "$plan")
+          tag=$(jq -er 'select(.validation == "intended-channel") | .tag' "$plan")
           (cd candidate && python3 ../release-tools/scripts/release-operations.py notes \
             --commit "$SOURCE_COMMIT" --tag "$tag") > "$RUNNER_TEMP/release-notes.md"
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
