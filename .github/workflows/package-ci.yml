@@ -1,0 +1,69 @@
+name: Reusable package CI
+
+on:
+  workflow_call:
+    inputs:
+      runtime-matrix:
+        description: 'JSON matrix with include rows containing php and an optional laravel/framework constraint in laravel.'
+        type: string
+        required: true
+      working-directory:
+        description: 'Package directory relative to the caller checkout.'
+        type: string
+        default: '.'
+      extensions:
+        description: 'Comma-separated PHP extensions needed by this package.'
+        type: string
+        default: ''
+      test-script:
+        description: 'Name of the Composer script that runs the package checks.'
+        type: string
+        default: test
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: PHP ${{ matrix.php }} / Laravel ${{ matrix.laravel || 'manifest defaults' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.runtime-matrix) }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP and Composer
+        uses: shivammathur/setup-php@fcafdd6392932010c2bd5094439b8e33be2a8a09 # 2.37.0
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: ${{ inputs.extensions }}
+          tools: composer:v2
+          coverage: none
+
+      - name: Validate Composer manifest
+        run: composer validate --strict
+
+      - name: Install Composer dependencies
+        if: ${{ !matrix.laravel }}
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Resolve selected Laravel version and install dependencies
+        if: ${{ matrix.laravel }}
+        env:
+          LARAVEL_CONSTRAINT: ${{ matrix.laravel }}
+        run: |
+          composer update --with "laravel/framework:${LARAVEL_CONSTRAINT}" --no-interaction --no-progress --prefer-dist
+          composer show laravel/framework
+
+      - name: Run package tests
+        env:
+          PACKAGE_TEST_SCRIPT: ${{ inputs.test-script }}
+        run: composer run-script --no-interaction -- "$PACKAGE_TEST_SCRIPT"
