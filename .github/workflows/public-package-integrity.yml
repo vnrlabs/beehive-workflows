@@ -1,0 +1,177 @@
+name: Public package integrity
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: 'Package directory relative to the caller checkout.'
+        type: string
+        default: '.'
+      php-version:
+        description: 'Supported PHP version for the clean consumer.'
+        type: string
+        required: true
+      extensions:
+        description: 'Comma-separated PHP extensions required by the package.'
+        type: string
+        default: ''
+      approved-licenses:
+        description: 'JSON array of reviewed SPDX license identifiers for the package and runtime dependencies.'
+        type: string
+        required: true
+      required-files:
+        description: 'JSON array of additional package-relative paths required in the artifact.'
+        type: string
+        default: '[]'
+      quality-script:
+        description: 'Optional Composer script for package-specific quality checks.'
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_IMAGE: ghcr.io/gitleaks/gitleaks@sha256:105ac66a57b2bb8afb61a3b8a5dcc4817773d03724a7e8a515214cfe58225556 # v8.30.0, linux amd64
+  GITLEAKS_CONFIG_TOML: |
+    [extend]
+    useDefault = true
+
+jobs:
+  integrity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Scan package history with redacted findings
+        run: |
+          package_path=$(realpath --relative-to="$GITHUB_WORKSPACE" "$PWD")
+          log_options=HEAD
+          if [[ "$package_path" != "." ]]; then
+            if [[ ! "$package_path" =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$ || "$package_path" == .. || "$package_path" == ../* ]]; then
+              echo "Use a package directory within the checkout with no spaces or special characters."
+              exit 1
+            fi
+            log_options="HEAD -- $package_path"
+          fi
+          docker run --rm --network none -v "$GITHUB_WORKSPACE:/source:ro" \
+            -e GITLEAKS_CONFIG_TOML -e GIT_CONFIG_COUNT=1 \
+            -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/source \
+            "$GITLEAKS_IMAGE" git --redact=100 --ignore-gitleaks-allow \
+            --gitleaks-ignore-path=/dev/null --log-opts="$log_options" /source
+
+      - name: Set up PHP and Composer
+        uses: shivammathur/setup-php@fcafdd6392932010c2bd5094439b8e33be2a8a09 # 2.37.0
+        with:
+          php-version: ${{ inputs.php-version }}
+          extensions: ${{ inputs.extensions }}
+          tools: composer:v2
+          coverage: none
+
+      - name: Validate Composer manifest
+        run: composer validate --strict --no-plugins --no-scripts
+
+      - name: Build and inspect the Composer archive
+        env:
+          REQUIRED_FILES: ${{ inputs.required-files }}
+        run: |
+          release_dir=$(mktemp -d)
+          printf 'RELEASE_DIR=%s\n' "$release_dir" >> "$GITHUB_ENV"
+          mkdir "$release_dir/artifact"
+          composer archive --format=tar --dir="$release_dir" --file=package \
+            --no-interaction --no-plugins --no-scripts
+          tar -xf "$release_dir/package.tar" -C "$release_dir/artifact"
+
+          if [[ -n "$(find "$release_dir/artifact" -type l -print -quit)" ]]; then
+            echo "Archive contains a symbolic link. Verify package files and archive exclusions."
+            exit 1
+          fi
+          if [[ -n "$(find "$release_dir/artifact" -type f \( -name auth.json -o -name .env -o -name '.env.*' ! -name '.env.example' \) -print -quit)" ]]; then
+            echo "Archive contains an environment or Composer authentication file."
+            exit 1
+          fi
+
+          paths=$(jq -er '
+            if type == "array" and all(.[]; type == "string" and
+              test("^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$") and
+              (split("/") | all(.[]; . != "." and . != "..")))
+            then ["composer.json", "LICENSE"] + . | unique[]
+            else error("required-files must be a JSON array of relative package paths")
+            end
+          ' <<< "$REQUIRED_FILES")
+          while IFS= read -r path; do
+            if [[ ! -e "$release_dir/artifact/$path" ]]; then
+              printf 'Required path missing from archive: %s\n' "$path"
+              exit 1
+            fi
+          done <<< "$paths"
+          test -s "$release_dir/artifact/LICENSE" || { echo "The archive LICENSE must be a nonempty file."; exit 1; }
+
+      - name: Scan archive with redacted findings
+        run: |
+          docker run --rm --network none -v "$RELEASE_DIR/artifact:/artifact:ro" \
+            -e GITLEAKS_CONFIG_TOML "$GITLEAKS_IMAGE" dir --redact=100 \
+            --ignore-gitleaks-allow --gitleaks-ignore-path=/dev/null --max-archive-depth=2 /artifact
+
+      - name: Install archive from a clean public consumer
+        working-directory: ${{ runner.temp }}
+        run: |
+          export COMPOSER_HOME="$RELEASE_DIR/composer-home"
+          unset COMPOSER_AUTH
+          package_name=$(jq -er '.name | strings | select(test("^[a-z0-9_.-]+/[a-z0-9_.-]+$"))' "$RELEASE_DIR/artifact/composer.json")
+          mkdir "$RELEASE_DIR/consumer"
+          cd "$RELEASE_DIR/consumer"
+          jq -n --arg package "$package_name" --arg artifact "$RELEASE_DIR/artifact" '{
+            name: "beehive/release-consumer",
+            require: {($package): "dev-beehive-release-candidate"},
+            repositories: [{
+              type: "path", url: $artifact,
+              options: {symlink: false, versions: {($package): "dev-beehive-release-candidate"}}
+            }]
+          }' > composer.json
+          composer install --no-dev --no-plugins --no-scripts --no-interaction --no-progress --prefer-dist
+
+      - name: Audit resolved runtime dependencies
+        run: |
+          cd "$RELEASE_DIR/consumer"
+          export COMPOSER_HOME="$RELEASE_DIR/composer-home"
+          unset COMPOSER_AUTH
+          composer audit --locked --no-dev --no-interaction --no-plugins --no-scripts
+
+      - name: Check reviewed runtime licenses
+        env:
+          APPROVED_LICENSES: ${{ inputs.approved-licenses }}
+        run: |
+          cd "$RELEASE_DIR/consumer"
+          export COMPOSER_HOME="$RELEASE_DIR/composer-home"
+          composer licenses --no-dev --format=json --no-interaction --no-plugins --no-scripts > "$RELEASE_DIR/licenses.json"
+          unapproved=$(jq -r --argjson approved "$APPROVED_LICENSES" '
+            if ($approved | type != "array" or length == 0 or any(.[]; type != "string" or length == 0))
+            then error("approved-licenses must be a nonempty JSON array of reviewed license identifiers")
+            else .dependencies | to_entries[] | select(
+              (.value.license | length == 0) or
+              any(.value.license[]; . as $license | $approved | index($license) == null)
+            ) | "\(.key): \(.value.license | join(", ") | if . == "" then "missing license" else . end)"
+            end
+          ' "$RELEASE_DIR/licenses.json")
+          if [[ -n "$unapproved" ]]; then
+            printf 'Licenses requiring review:\n%s\n' "$unapproved"
+            exit 1
+          fi
+          printf 'Reviewed license identifiers verified for the package and its runtime dependencies.\n'
+
+      - name: Run package quality checks
+        if: inputs.quality-script != ''
+        env:
+          QUALITY_SCRIPT: ${{ inputs.quality-script }}
+        run: |
+          composer install --no-interaction --no-progress --prefer-dist --no-plugins --no-scripts
+          composer run-script --no-interaction -- "$QUALITY_SCRIPT"
