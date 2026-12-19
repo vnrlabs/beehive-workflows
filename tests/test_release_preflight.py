@@ -73,6 +73,13 @@ class ReleasePreflightTest(unittest.TestCase):
         self.assertIn("Destination tag v1.2.3 points to", conflict.stderr)
         self.assertNotEqual(conflict.returncode, 0)
 
+    def test_public_dependency_resolves_from_packagist(self):
+        self.manifest["require"] = {"psr/log": "^3"}
+        plan = self.successful_plan(self.run_plan(self.commit()))
+        self.assertEqual(plan["validation"], "intended-channel")
+        self.assertEqual(plan["runtime_dependency_order"][0]["package"], "psr/log")
+        self.assertTrue(plan["runtime_dependency_order"][0]["version"].lstrip("v").startswith("3."))
+
     def test_invalid_version_and_mutable_commit(self):
         commit = self.commit()
         for version in ("1.2", "v1.2.3", "1.2.3-01"):
@@ -119,6 +126,11 @@ class ReleasePreflightTest(unittest.TestCase):
         self.assertIn("Public preflight uses Packagist only",
                       self.run_plan(commit, "--repositories", str(registry_file)).stderr)
         self.assertEqual(self.git("ls-remote", "--tags", "origin"), "")
+        registry[0]["package"][2]["require"] = {dependency: "^1"}
+        registry_file.write_text(json.dumps(registry))
+        cycle = self.run_plan(commit, *options)
+        self.assertNotEqual(cycle.returncode, 0)
+        self.assertIn("dependency cycle", cycle.stderr)
 
 
 if __name__ == "__main__":

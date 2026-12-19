@@ -145,7 +145,7 @@ def plan(args):
         if not manifest_path.is_file():
             raise PreflightError("The selected standalone commit must have composer.json at its root.")
         manifest = json.loads(manifest_path.read_text())
-        if manifest.get("name") != args.package or "version" in manifest:
+        if not isinstance(manifest, dict) or manifest.get("name") != args.package or "version" in manifest:
             raise PreflightError("Composer name must match --package, and the manifest must omit version.")
         requirements = manifest.get("require", {})
         dev_requirements = manifest.get("require-dev", {})
