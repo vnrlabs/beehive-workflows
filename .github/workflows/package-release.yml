@@ -65,7 +65,7 @@ concurrency:
 
 env:
   RELEASE_TOOLS_REF: f9e946116b414810ce0fd6a27cc667206084728a
-  RELEASE_PREFLIGHT_REF: 304dc1d8e75dcbaa2556c564cd1fedda3028bf0c
+  RELEASE_PREFLIGHT_REF: 1a35a6533758306dfef0e7d6239a5c592adfcffb
   SOURCE_COMMIT: ${{ inputs.commit }}
   PACKAGE: ${{ inputs.package }}
   VERSION: ${{ inputs.version }}
