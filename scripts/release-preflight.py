@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Plan one immutable package release using Git and Composer."""
 import argparse
+from graphlib import CycleError, TopologicalSorter
 import io
 import json
 import os
@@ -78,7 +79,7 @@ def inspect_tags(repository, remote, tag, commit):
 
 
 def resolve(directory, composer_home, auth, step, root_version=None):
-    composer_home.mkdir()
+    composer_home.mkdir(exist_ok=True)
     env = {key: value for key, value in os.environ.items() if not key.startswith("COMPOSER")}
     env["COMPOSER_HOME"] = str(composer_home)
     if root_version:
@@ -93,25 +94,47 @@ def resolve(directory, composer_home, auth, step, root_version=None):
     return json.loads((directory / "composer.lock").read_text())
 
 
-def dependency_order(packages):
-    by_name = {package["name"]: package for package in packages}
-    visiting, ordered = set(), {}
+def reachable(graph, start):
+    seen = {start}
+    pending = [start]
+    while pending:
+        for node in graph[pending.pop()] - seen:
+            seen.add(node)
+            pending.append(node)
+    return seen
 
-    def visit(name):
-        if name in visiting:
-            raise PreflightError(f"Composer resolved a dependency cycle involving {name}.")
-        if name in ordered:
-            return
-        visiting.add(name)
-        for dependency in sorted(by_name[name].get("require", {})):
-            if dependency in by_name:
-                visit(dependency)
-        visiting.remove(name)
-        ordered[name] = by_name[name]["version"]
 
-    for name in sorted(by_name):
-        visit(name)
-    return [{"package": name, "version": version} for name, version in ordered.items()]
+def dependency_order(packages, *, allow_external_cycles, candidate):
+    # Composer selects versions. Sort only to report dependencies before their consumers.
+    versions = {package["name"]: package["version"] for package in packages}
+    graph = {
+        package["name"]: versions.keys() & package.get("require", {}).keys()
+        for package in sorted(packages, key=lambda package: package["name"])
+    }
+    cycles = []
+    while True:
+        try:
+            names = list(TopologicalSorter({name: sorted(deps) for name, deps in graph.items()}).static_order())
+            return [{"package": name, "version": versions[name]} for name in names], cycles
+        except CycleError as error:
+            seed = error.args[1][0]
+            # Inspect the whole strongly connected group, even if the first cycle
+            # returned by graphlib happens to omit a Beehive package in the group.
+            reverse = {name: set() for name in graph}
+            for name, deps in graph.items():
+                for dep in deps:
+                    reverse[dep].add(name)
+            group = reachable(graph, seed) & reachable(reverse, seed)
+            if not allow_external_cycles or any(name == candidate or name.startswith("vnrlabs/") for name in group):
+                raise PreflightError(f"Composer resolved a dependency cycle involving {', '.join(sorted(group))}.") from error
+
+            cycles.append(sorted(group))
+            predecessors = set().union(*(graph[name] for name in group)) - group
+            for name, deps in graph.items():
+                if name in group:
+                    graph[name] = predecessors.copy()
+                elif deps & group:
+                    deps.update(group)
 
 
 def plan(args):
@@ -136,6 +159,7 @@ def plan(args):
 
     with tempfile.TemporaryDirectory(prefix="beehive-release-") as temp:
         scratch = Path(temp)
+        composer_home = scratch / "composer-home"
         source = scratch / "candidate"
         source.mkdir()
         archive = command(["git", "archive", commit], repository, "Read immutable package source")
@@ -161,17 +185,21 @@ def plan(args):
             "require": {args.package: args.version},
             "repositories": [candidate, *repositories],
         }))
-        runtime = resolve(consumer, scratch / "runtime-home", auth, "Resolve runtime dependencies")
-        ordered = dependency_order(runtime["packages"])
+        runtime = resolve(consumer, composer_home, auth, "Resolve runtime dependencies")
+        ordered, runtime_cycles = dependency_order(
+            runtime["packages"], allow_external_cycles=isolated_public, candidate=args.package,
+        )
 
         # Resolve the development root independently with its declared constraints.
-        dev = {key: value for key, value in manifest.items() if key != "repositories"}
-        dev["repositories"] = repositories
-        manifest_path.write_text(json.dumps(dev))
+        manifest["repositories"] = repositories
+        manifest_path.write_text(json.dumps(manifest))
         development = resolve(
-            source, scratch / "dev-home", auth, "Resolve development dependencies", args.version,
+            source, composer_home, auth, "Resolve development dependencies", args.version,
         )
-        dependency_order(development["packages"] + development["packages-dev"])
+        _, development_cycles = dependency_order(
+            development["packages"] + development["packages-dev"],
+            allow_external_cycles=isolated_public, candidate=args.package,
+        )
 
     return {
         "package": args.package, "commit": commit, "version": args.version, "tag": tag,
@@ -181,6 +209,7 @@ def plan(args):
         "required_evidence": ["shared CI and integrity checks", "release approval", "post-tag channel verification"],
         "runtime_constraints": requirements, "development_constraints": dev_requirements,
         "runtime_dependency_order": [entry for entry in ordered if entry["package"] != args.package],
+        "external_dependency_cycles": {"runtime": runtime_cycles, "development": development_cycles},
         "development_versions": {
             package["name"]: package["version"] for package in development["packages-dev"]
         },
