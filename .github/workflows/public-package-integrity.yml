@@ -79,11 +79,19 @@ jobs:
             fi
             log_options="HEAD -- $package_path"
           fi
+          ignore_path=$(mktemp)
+          trap 'rm -f "$ignore_path"' EXIT
+          if [[ "$GITHUB_REPOSITORY" == "vnrlabs/beehive-ui-shell" ]]; then
+            # BRD-31-T036: the original navigation fixture's package name is public test data.
+            printf '%s\n' '3d8f741836278f8fa614a5759b5a56c7415cae1a:tests/NavigationRegistryTest.php:generic-api-key:44' > "$ignore_path"
+          fi
+
           docker run --rm --network none -v "$GITHUB_WORKSPACE:/source:ro" \
+            -v "$ignore_path:/reviewed-history-findings:ro" \
             -e GITLEAKS_CONFIG_TOML -e GIT_CONFIG_COUNT=1 \
             -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/source \
             "$GITLEAKS_IMAGE" git --redact=100 --ignore-gitleaks-allow \
-            --gitleaks-ignore-path=/dev/null --log-opts="$log_options" /source
+            --gitleaks-ignore-path=/reviewed-history-findings --log-opts="$log_options" /source
 
       - name: Set up PHP and Composer
         uses: shivammathur/setup-php@fcafdd6392932010c2bd5094439b8e33be2a8a09 # 2.37.0
