@@ -184,8 +184,7 @@ jobs:
             if ($approved | type != "array" or length == 0 or any(.[]; type != "string" or length == 0))
             then error("approved-licenses must be a nonempty JSON array of reviewed license identifiers")
             else .dependencies | to_entries[] | select(
-              (.value.license | length == 0) or
-              any(.value.license[]; . as $license | $approved | index($license) == null)
+              all(.value.license[]?; . as $license | $approved | index($license) == null)
             ) | "\(.key): \(.value.license | join(", ") | if . == "" then "missing license" else . end)"
             end
           ' "$RELEASE_DIR/licenses.json")

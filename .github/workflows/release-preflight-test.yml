@@ -10,6 +10,8 @@ on:
       - 'tests/test_package_release_workflow.py'
       - 'scripts/release-operations.py'
       - '.github/workflows/package-release.yml'
+      - '.github/workflows/public-package-integrity.yml'
+      - 'tests/test_license_choices.py'
 
 permissions:
   contents: read
@@ -32,6 +34,8 @@ jobs:
         run: |
           workflow="$RUNNER_TEMP/package-release.json"
           yq -o=json '.' .github/workflows/package-release.yml > "$workflow"
+          yq -o=json '.' .github/workflows/public-package-integrity.yml > "$RUNNER_TEMP/package-integrity.json"
+          printf 'PACKAGE_INTEGRITY_JSON=%s\n' "$RUNNER_TEMP/package-integrity.json" >> "$GITHUB_ENV"
           ref=$(jq -er .env.RELEASE_PREFLIGHT_REF "$workflow")
           [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
           printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
