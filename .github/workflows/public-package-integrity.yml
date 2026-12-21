@@ -1,8 +1,24 @@
-name: Public package integrity
+name: Package integrity
 
 on:
   workflow_call:
+    secrets:
+      composer-auth:
+        description: Read-only Composer authentication for private dependencies.
+        required: false
     inputs:
+      checkout-ref:
+        description: Exact source revision to inspect. Defaults to the caller revision.
+        type: string
+        default: ''
+      channel:
+        description: packagist or private-git.
+        type: string
+        default: packagist
+      repositories:
+        description: JSON array of approved source repositories for private Git.
+        type: string
+        default: '[]'
       working-directory:
         description: 'Package directory relative to the caller checkout.'
         type: string
@@ -50,6 +66,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+          ref: ${{ inputs.checkout-ref }}
 
       - name: Scan package history with redacted findings
         run: |
@@ -62,11 +79,19 @@ jobs:
             fi
             log_options="HEAD -- $package_path"
           fi
+          ignore_path=$(mktemp)
+          trap 'rm -f "$ignore_path"' EXIT
+          if [[ "$GITHUB_REPOSITORY" == "vnrlabs/beehive-ui-shell" ]]; then
+            # BRD-31-T036: the original navigation fixture's package name is public test data.
+            printf '%s\n' '3d8f741836278f8fa614a5759b5a56c7415cae1a:tests/NavigationRegistryTest.php:generic-api-key:44' > "$ignore_path"
+          fi
+
           docker run --rm --network none -v "$GITHUB_WORKSPACE:/source:ro" \
+            -v "$ignore_path:/reviewed-history-findings:ro" \
             -e GITLEAKS_CONFIG_TOML -e GIT_CONFIG_COUNT=1 \
             -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/source \
             "$GITLEAKS_IMAGE" git --redact=100 --ignore-gitleaks-allow \
-            --gitleaks-ignore-path=/dev/null --log-opts="$log_options" /source
+            --gitleaks-ignore-path=/reviewed-history-findings --log-opts="$log_options" /source
 
       - name: Set up PHP and Composer
         uses: shivammathur/setup-php@fcafdd6392932010c2bd5094439b8e33be2a8a09 # 2.37.0
@@ -121,29 +146,39 @@ jobs:
             -e GITLEAKS_CONFIG_TOML "$GITLEAKS_IMAGE" dir --redact=100 \
             --ignore-gitleaks-allow --gitleaks-ignore-path=/dev/null --max-archive-depth=2 /artifact
 
-      - name: Install archive from a clean public consumer
+      - name: Install archive from a clean consumer
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          COMPOSER_AUTH: ${{ secrets.composer-auth }}
+          RELEASE_REPOSITORIES: ${{ inputs.repositories }}
         working-directory: ${{ runner.temp }}
         run: |
           export COMPOSER_HOME="$RELEASE_DIR/composer-home"
-          unset COMPOSER_AUTH
+          case "$CHANNEL" in
+            packagist) unset COMPOSER_AUTH; RELEASE_REPOSITORIES='[]' ;;
+            private-git) ;;
+            *) echo "Unknown distribution channel."; exit 1 ;;
+          esac
           package_name=$(jq -er '.name | strings | select(test("^[a-z0-9_.-]+/[a-z0-9_.-]+$"))' "$RELEASE_DIR/artifact/composer.json")
           mkdir "$RELEASE_DIR/consumer"
           cd "$RELEASE_DIR/consumer"
-          jq -n --arg package "$package_name" --arg artifact "$RELEASE_DIR/artifact" '{
+          jq -n --arg package "$package_name" --arg artifact "$RELEASE_DIR/artifact" \
+            --argjson additional "$RELEASE_REPOSITORIES" '{
             name: "beehive/release-consumer",
             require: {($package): "dev-beehive-release-candidate"},
             repositories: [{
               type: "path", url: $artifact,
               options: {symlink: false, versions: {($package): "dev-beehive-release-candidate"}}
-            }]
+            }] + $additional
           }' > composer.json
           composer install --no-dev --no-plugins --no-scripts --no-interaction --no-progress --prefer-dist
 
       - name: Audit resolved runtime dependencies
+        env:
+          COMPOSER_AUTH: ${{ inputs.channel == 'private-git' && secrets.composer-auth || '' }}
         run: |
           cd "$RELEASE_DIR/consumer"
           export COMPOSER_HOME="$RELEASE_DIR/composer-home"
-          unset COMPOSER_AUTH
           composer audit --locked --no-dev --no-interaction --no-plugins --no-scripts
 
       - name: Check reviewed runtime licenses
@@ -157,8 +192,7 @@ jobs:
             if ($approved | type != "array" or length == 0 or any(.[]; type != "string" or length == 0))
             then error("approved-licenses must be a nonempty JSON array of reviewed license identifiers")
             else .dependencies | to_entries[] | select(
-              (.value.license | length == 0) or
-              any(.value.license[]; . as $license | $approved | index($license) == null)
+              all(.value.license[]?; . as $license | $approved | index($license) == null)
             ) | "\(.key): \(.value.license | join(", ") | if . == "" then "missing license" else . end)"
             end
           ' "$RELEASE_DIR/licenses.json")
@@ -171,6 +205,7 @@ jobs:
       - name: Run package quality checks
         if: inputs.quality-script != ''
         env:
+          COMPOSER_AUTH: ${{ inputs.channel == 'private-git' && secrets.composer-auth || '' }}
           QUALITY_SCRIPT: ${{ inputs.quality-script }}
         run: |
           composer install --no-interaction --no-progress --prefer-dist --no-plugins --no-scripts

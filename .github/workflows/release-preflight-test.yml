@@ -6,6 +6,12 @@ on:
       - '.github/workflows/release-preflight-test.yml'
       - 'scripts/release-preflight.py'
       - 'tests/test_release_preflight.py'
+      - 'tests/test_release_operations.py'
+      - 'tests/test_package_release_workflow.py'
+      - 'scripts/release-operations.py'
+      - '.github/workflows/package-release.yml'
+      - '.github/workflows/public-package-integrity.yml'
+      - 'tests/test_license_choices.py'
 
 permissions:
   contents: read
@@ -23,4 +29,25 @@ jobs:
           php-version: '8.5'
           tools: composer:v2
           coverage: none
+      - name: Read the reviewed preflight ref from the release workflow
+        id: pin
+        run: |
+          workflow="$RUNNER_TEMP/package-release.json"
+          yq -o=json '.' .github/workflows/package-release.yml > "$workflow"
+          yq -o=json '.' .github/workflows/public-package-integrity.yml > "$RUNNER_TEMP/package-integrity.json"
+          printf 'PACKAGE_INTEGRITY_JSON=%s\n' "$RUNNER_TEMP/package-integrity.json" >> "$GITHUB_ENV"
+          ref=$(jq -er .env.RELEASE_PREFLIGHT_REF "$workflow")
+          [[ "$ref" =~ ^[0-9a-f]{40}$ ]]
+          printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
+          printf 'RELEASE_WORKFLOW_JSON=%s\n' "$workflow" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
+        with:
+          repository: vnrlabs/beehive-workflows
+          ref: ${{ steps.pin.outputs.ref }}
+          path: reviewed-preflight
+          persist-credentials: false
+
       - run: python3 -m unittest discover -s tests -v
+        env:
+          REVIEWED_PREFLIGHT_SCRIPT: ${{ github.workspace }}/reviewed-preflight/scripts/release-preflight.py

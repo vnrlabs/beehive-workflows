@@ -2,7 +2,15 @@ name: Reusable package CI
 
 on:
   workflow_call:
+    secrets:
+      composer-auth:
+        description: Read-only Composer authentication for private dependencies.
+        required: false
     inputs:
+      checkout-ref:
+        description: Exact source revision to check. Defaults to the caller revision.
+        type: string
+        default: ''
       runtime-matrix:
         description: 'JSON matrix with include rows containing php and an optional laravel/framework constraint in laravel.'
         type: string
@@ -39,6 +47,7 @@ jobs:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
           persist-credentials: false
+          ref: ${{ inputs.checkout-ref }}
 
       - name: Set up PHP and Composer
         uses: shivammathur/setup-php@fcafdd6392932010c2bd5094439b8e33be2a8a09 # 2.37.0
@@ -53,11 +62,14 @@ jobs:
 
       - name: Install Composer dependencies
         if: ${{ !matrix.laravel }}
+        env:
+          COMPOSER_AUTH: ${{ secrets.composer-auth }}
         run: composer install --no-interaction --no-progress --prefer-dist
 
       - name: Resolve selected Laravel version and install dependencies
         if: ${{ matrix.laravel }}
         env:
+          COMPOSER_AUTH: ${{ secrets.composer-auth }}
           LARAVEL_CONSTRAINT: ${{ matrix.laravel }}
         run: |
           composer update --with "laravel/framework:${LARAVEL_CONSTRAINT}" --no-interaction --no-progress --prefer-dist
@@ -65,5 +77,6 @@ jobs:
 
       - name: Run package tests
         env:
+          COMPOSER_AUTH: ${{ secrets.composer-auth }}
           PACKAGE_TEST_SCRIPT: ${{ inputs.test-script }}
         run: composer run-script --no-interaction -- "$PACKAGE_TEST_SCRIPT"

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,27 @@ class ReleasePreflightTest(unittest.TestCase):
         self.assertEqual(plan["validation"], "intended-channel")
         self.assertEqual(plan["runtime_dependency_order"][0]["package"], "psr/log")
         self.assertTrue(plan["runtime_dependency_order"][0]["version"].lstrip("v").startswith("3."))
+
+    def test_public_flysystem_cycle_is_reported_without_blocking_release(self):
+        self.manifest["require"] = {"league/flysystem": "^3.36"}
+        plan = self.successful_plan(self.run_plan(self.commit()))
+        self.assertIn(["league/flysystem", "league/flysystem-local"],
+                      plan["external_dependency_cycles"]["runtime"])
+        self.assertIn(["league/flysystem", "league/flysystem-local"],
+                      plan["external_dependency_cycles"]["development"])
+
+    def test_external_subcycle_does_not_hide_beehive_cycle(self):
+        module = runpy.run_path(str(PREFLIGHT))
+        packages = [
+            {"name": name, "version": "1.0.0", "require": dict.fromkeys(deps, "^1")}
+            for name, deps in (
+                ("example/a", ["example/b"]),
+                ("example/b", ["example/a", "vnrlabs/dependency"]),
+                ("vnrlabs/dependency", ["example/a"]),
+            )
+        ]
+        with self.assertRaisesRegex(module["PreflightError"], "vnrlabs/dependency"):
+            module["dependency_order"](packages, allow_external_cycles=True, candidate=self.manifest["name"])
 
     def test_invalid_version_and_mutable_commit(self):
         commit = self.commit()
